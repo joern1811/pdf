@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strings"
 )
@@ -25,8 +26,21 @@ type Page struct {
 func (r *Reader) Page(num int) Page {
 	num-- // now 0-indexed
 	page := r.Trailer().Key("Root").Key("Pages")
+	// A malformed or hostile page tree may contain cycles (a Pages node
+	// listing itself or an ancestor as kid); never visit a node twice.
+	visited := map[objptr]bool{}
+	depth := 0
 Search:
 	for page.Key("Type").Name() == "Pages" {
+		if depth++; depth > maxPageTreeDepth {
+			return Page{}
+		}
+		if page.ptr != (objptr{}) {
+			if visited[page.ptr] {
+				return Page{}
+			}
+			visited[page.ptr] = true
+		}
 		count := int(page.Key("Count").Int64())
 		if count < num {
 			return Page{}
@@ -54,6 +68,9 @@ Search:
 	}
 	return Page{}
 }
+
+// maxPageTreeDepth bounds the nesting of Pages nodes; real files use a few levels.
+const maxPageTreeDepth = 64
 
 // NumPage returns the number of pages in the PDF file.
 func (r *Reader) NumPage() int {
@@ -144,7 +161,7 @@ func (p Page) Fonts() []string {
 
 // Font returns the font with the given name associated with the page.
 func (p Page) Font(name string) Font {
-	return Font{p.Resources().Key("Font").Key(name), nil}
+	return Font{V: p.Resources().Key("Font").Key(name)}
 }
 
 // fontCache returns the page's fonts keyed by name, parsing each font only
@@ -165,6 +182,7 @@ func (p Page) fontCache() map[string]*Font {
 type Font struct {
 	V   Value
 	enc TextEncoding
+	cid cidWidths
 }
 
 // BaseFont returns the font's name (BaseFont property).
@@ -578,67 +596,74 @@ func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
 	if p.V.IsNull() || p.V.Key("Contents").Kind() == Null {
 		return "", nil
 	}
-	strm := p.V.Key("Contents")
-	var enc TextEncoding = &nopEncoder{}
-
 	if fonts == nil {
 		fonts = p.fontCache()
 	}
 
 	var textBuilder bytes.Buffer
-	showText := func(s string) {
-		textBuilder.WriteString(s)
-	}
-	showEncodedText := func(s string) {
-		textBuilder.WriteString(decodeText(enc, s))
-	}
+	var forms formWalker
+	var walk func(strm, res Value, fonts map[string]*Font, depth int)
+	walk = func(strm, res Value, fonts map[string]*Font, depth int) {
+		var enc TextEncoding = &nopEncoder{}
+		showText := func(s string) {
+			textBuilder.WriteString(s)
+		}
+		showEncodedText := func(s string) {
+			textBuilder.WriteString(decodeText(enc, s))
+		}
 
-	Interpret(strm, func(stk *Stack, op string) {
-		args := popArgs(stk)
+		Interpret(strm, func(stk *Stack, op string) {
+			args := popArgs(stk)
 
-		switch op {
-		default:
-			// Easier debug
-			// fmt.Println("<DEBUG><op>", op, "</op><args>", args, "</args>")
-			return
-		case "BT": // add a space between text objects
-			showText("\n")
-		case "T*": // move to start of next line
-			showEncodedText("\n")
-		case "Tf": // set text font and size
-			if len(args) != 2 {
-				panic("bad TL")
-			}
-			if font, ok := fonts[args[0].Name()]; ok {
-				enc = font.Encoder()
-			} else {
-				enc = &nopEncoder{}
-			}
-		case "\"": // set spacing, move to next line, and show text
-			if len(args) != 3 {
-				panic("bad \" operator")
-			}
-			fallthrough
-		case "'": // move to next line and show text
-			if len(args) != 1 {
-				panic("bad ' operator")
-			}
-			fallthrough
-		case "Tj": // show text
-			if len(args) != 1 {
-				panic("bad Tj operator")
-			}
-			showEncodedText(args[0].RawString())
-		case "TJ": // show text, allowing individual glyph positioning
-			v := args[0]
-			for i := 0; i < v.Len(); i++ {
-				x := v.Index(i)
-				if x.Kind() == String {
-					showEncodedText(x.RawString())
+			switch op {
+			default:
+				// Easier debug
+				// fmt.Println("<DEBUG><op>", op, "</op><args>", args, "</args>")
+				return
+			case "Do": // paint an XObject; forms carry their own content
+				if form, formRes, ok := forms.form(res, args, depth); ok {
+					walk(form, formRes, fontsOf(formRes), depth+1)
+				}
+			case "BT": // add a space between text objects
+				showText("\n")
+			case "T*": // move to start of next line
+				showEncodedText("\n")
+			case "Tf": // set text font and size
+				if len(args) != 2 {
+					panic("bad TL")
+				}
+				if font, ok := fonts[args[0].Name()]; ok {
+					enc = font.Encoder()
+				} else {
+					enc = &nopEncoder{}
+				}
+			case "\"": // set spacing, move to next line, and show text
+				if len(args) != 3 {
+					panic("bad \" operator")
+				}
+				fallthrough
+			case "'": // move to next line and show text
+				if len(args) != 1 {
+					panic("bad ' operator")
+				}
+				fallthrough
+			case "Tj": // show text
+				if len(args) != 1 {
+					panic("bad Tj operator")
+				}
+				showEncodedText(args[0].RawString())
+			case "TJ": // show text, allowing individual glyph positioning
+				v := args[0]
+				for i := 0; i < v.Len(); i++ {
+					x := v.Index(i)
+					if x.Kind() == String {
+						showEncodedText(x.RawString())
+					}
 				}
 			}
-		}
-	})
+		})
+	}
+	walk(p.V.Key("Contents"), p.Resources(), fonts, 0)
 	return textBuilder.String(), nil
 }
 
@@ -655,11 +680,13 @@ type Columns []*Column
 func (p Page) GetTextByColumn() (result Columns, err error) {
 	defer recoverTo(&err, func() { result = Columns{} })
 
-	showText := func(enc TextEncoding, currentX, currentY float64, s string) {
+	showText := func(enc TextEncoding, currentX, currentY, w, fontSize float64, s string) {
 		text := Text{
-			S: decodeText(enc, s),
-			X: currentX,
-			Y: currentY,
+			S:        decodeText(enc, s),
+			X:        currentX,
+			Y:        currentY,
+			W:        w,
+			FontSize: fontSize,
 		}
 
 		var currentColumn *Column
@@ -709,11 +736,13 @@ type Rows []*Row
 func (p Page) GetTextByRow() (result Rows, err error) {
 	defer recoverTo(&err, func() { result = Rows{} })
 
-	showText := func(enc TextEncoding, currentX, currentY float64, s string) {
+	showText := func(enc TextEncoding, currentX, currentY, w, fontSize float64, s string) {
 		text := Text{
-			S: decodeText(enc, s),
-			X: currentX,
-			Y: currentY,
+			S:        decodeText(enc, s),
+			X:        currentX,
+			Y:        currentY,
+			W:        w,
+			FontSize: fontSize,
 		}
 
 		var currentRow *Row
@@ -750,70 +779,169 @@ func (p Page) GetTextByRow() (result Rows, err error) {
 	return result, err
 }
 
-func (p Page) walkTextBlocks(walker func(enc TextEncoding, x, y float64, s string)) {
+func (p Page) walkTextBlocks(walker func(enc TextEncoding, x, y, w, fontSize float64, s string)) {
 	// Handle in case the content page is empty
 	if p.V.IsNull() || p.V.Key("Contents").Kind() == Null {
 		return
 	}
 
-	strm := p.V.Key("Contents")
-
-	fonts := p.fontCache()
-
-	var enc TextEncoding = &nopEncoder{}
-	var currentX, currentY float64
-	Interpret(strm, func(stk *Stack, op string) {
-		args := popArgs(stk)
-
-		// if DebugOn {
-		// 	fmt.Println(op, "->", args)
-		// }
-
-		switch op {
-		default:
-			return
-		case "T*": // move to start of next line
-		case "Tf": // set text font and size
-			if len(args) != 2 {
-				panic("bad TL")
+	// Positions are reported in user space: the text matrix combined with
+	// the current transformation matrix (cm, q/Q, form matrices), so rows
+	// come out in visual order even when a producer flips the y axis. Each
+	// string advances the text matrix by its glyph widths, so pieces placed
+	// next to each other line up and w is the extent of the piece.
+	type state struct {
+		ctm matrix
+		tl  float64 // text leading
+		tc  float64 // character spacing
+		tw  float64 // word spacing
+		th  float64 // horizontal scaling (1 = 100 %)
+		tfs float64 // font size
+		tf  *Font
+	}
+	g := state{ctm: ident, th: 1}
+	var gstack []state
+	tm, tlm := ident, ident
+	userPos := func() (float64, float64) {
+		m := tm.mul(g.ctm)
+		return m[2][0], m[2][1]
+	}
+	show := func(enc TextEncoding, raw string) {
+		x0, y0 := userPos()
+		codes, widths := g.tf.glyphAdvances(raw)
+		for i, c := range codes {
+			tx := widths[i]/1000*g.tfs + g.tc
+			if c == ' ' && len(raw) == len(codes) { // word spacing: single-byte code 32 only
+				tx += g.tw
 			}
-
-			if font, ok := fonts[args[0].Name()]; ok {
-				enc = font.Encoder()
-			} else {
-				enc = &nopEncoder{}
-			}
-		case "\"": // set spacing, move to next line, and show text
-			if len(args) != 3 {
-				panic("bad \" operator")
-			}
-			fallthrough
-		case "'": // move to next line and show text
-			if len(args) != 1 {
-				panic("bad ' operator")
-			}
-			fallthrough
-		case "Tj": // show text
-			if len(args) != 1 {
-				panic("bad Tj operator")
-			}
-
-			walker(enc, currentX, currentY, args[0].RawString())
-		case "TJ": // show text, allowing individual glyph positioning
-			v := args[0]
-			for i := 0; i < v.Len(); i++ {
-				x := v.Index(i)
-				if x.Kind() == String {
-					walker(enc, currentX, currentY, x.RawString())
-				}
-			}
-		case "Td":
-			walker(enc, currentX, currentY, "")
-		case "Tm":
-			currentX = args[4].Float64()
-			currentY = args[5].Float64()
+			tm = matrix{{1, 0, 0}, {0, 1, 0}, {tx * g.th, 0, 1}}.mul(tm)
 		}
-	})
+		x1, _ := userPos()
+		trm := matrix{{g.tfs * g.th, 0, 0}, {0, g.tfs, 0}, {0, 0, 1}}.mul(tm).mul(g.ctm)
+		walker(enc, x0, y0, x1-x0, math.Abs(trm[1][1]), raw)
+	}
+	nextLine := func() {
+		tlm = matrix{{1, 0, 0}, {0, 1, 0}, {0, -g.tl, 1}}.mul(tlm)
+		tm = tlm
+	}
+
+	var forms formWalker
+	var walk func(strm, res Value, fonts map[string]*Font, depth int)
+	walk = func(strm, res Value, fonts map[string]*Font, depth int) {
+		var enc TextEncoding = &nopEncoder{}
+		Interpret(strm, func(stk *Stack, op string) {
+			args := popArgs(stk)
+
+			switch op {
+			default:
+				return
+			case "Do": // paint an XObject; a form runs in a saved graphics state
+				if form, formRes, ok := forms.form(res, args, depth); ok {
+					saved, savedEnc := g, enc
+					g.ctm = formMatrix(form).mul(g.ctm)
+					walk(form, formRes, fontsOf(formRes), depth+1)
+					g, enc = saved, savedEnc
+				}
+			case "q": // save graphics state
+				gstack = append(gstack, g)
+			case "Q": // restore graphics state
+				if n := len(gstack) - 1; n >= 0 {
+					g = gstack[n]
+					gstack = gstack[:n]
+				}
+			case "cm": // concatenate matrix to the CTM
+				if len(args) != 6 {
+					panic("bad cm")
+				}
+				g.ctm = matrixOf(args).mul(g.ctm)
+			case "BT": // begin text: reset text and line matrix
+				tm, tlm = ident, ident
+			case "TL": // set text leading
+				if len(args) != 1 {
+					panic("bad TL")
+				}
+				g.tl = args[0].Float64()
+			case "Tc": // set character spacing
+				if len(args) != 1 {
+					panic("bad Tc")
+				}
+				g.tc = args[0].Float64()
+			case "Tw": // set word spacing
+				if len(args) != 1 {
+					panic("bad Tw")
+				}
+				g.tw = args[0].Float64()
+			case "Tz": // set horizontal scaling
+				if len(args) != 1 {
+					panic("bad Tz")
+				}
+				g.th = args[0].Float64() / 100
+			case "T*": // move to start of next line
+				nextLine()
+			case "Tf": // set text font and size
+				if len(args) != 2 {
+					panic("bad TL")
+				}
+				g.tfs = args[1].Float64()
+				if font, ok := fonts[args[0].Name()]; ok {
+					enc = font.Encoder()
+					g.tf = font
+				} else {
+					enc = &nopEncoder{}
+					g.tf = nil
+				}
+			case "\"": // set spacing, move to next line, and show text
+				if len(args) != 3 {
+					panic("bad \" operator")
+				}
+				g.tw = args[0].Float64()
+				g.tc = args[1].Float64()
+				args = args[2:]
+				fallthrough
+			case "'": // move to next line and show text
+				if len(args) != 1 {
+					panic("bad ' operator")
+				}
+				nextLine()
+				fallthrough
+			case "Tj": // show text
+				if len(args) != 1 {
+					panic("bad Tj operator")
+				}
+				show(enc, args[0].RawString())
+			case "TJ": // show text, allowing individual glyph positioning
+				v := args[0]
+				for i := 0; i < v.Len(); i++ {
+					x := v.Index(i)
+					if x.Kind() == String {
+						show(enc, x.RawString())
+					} else {
+						tx := -x.Float64() / 1000 * g.tfs * g.th
+						tm = matrix{{1, 0, 0}, {0, 1, 0}, {tx, 0, 1}}.mul(tm)
+					}
+				}
+			case "TD": // move text position and set leading
+				if len(args) != 2 {
+					panic("bad TD")
+				}
+				g.tl = -args[1].Float64()
+				fallthrough
+			case "Td": // move text position
+				if len(args) != 2 {
+					panic("bad Td")
+				}
+				tlm = matrix{{1, 0, 0}, {0, 1, 0}, {args[0].Float64(), args[1].Float64(), 1}}.mul(tlm)
+				tm = tlm
+			case "Tm": // set text matrix and line matrix
+				if len(args) != 6 {
+					panic("bad Tm")
+				}
+				tm = matrixOf(args)
+				tlm = tm
+			}
+		})
+	}
+	walk(p.V.Key("Contents"), p.Resources(), p.fontCache(), 0)
 }
 
 // Content returns the page's content.
@@ -822,7 +950,6 @@ func (p Page) Content() Content {
 	if p.V.IsNull() || p.V.Key("Contents").Kind() == Null {
 		return Content{}
 	}
-	strm := p.V.Key("Contents")
 	var enc TextEncoding = &nopEncoder{}
 
 	var g = gstate{
@@ -856,185 +983,198 @@ func (p Page) Content() Content {
 	}
 
 	var rect []Rect
-	var gstack []gstate
-	Interpret(strm, func(stk *Stack, op string) {
-		args := popArgs(stk)
-		switch op {
-		default:
-			// if DebugOn {
-			// 	fmt.Println(op, args)
-			// }
-			return
+	var forms formWalker
+	var walk func(strm, res Value, depth int)
+	walk = func(strm, res Value, depth int) {
+		var gstack []gstate
+		Interpret(strm, func(stk *Stack, op string) {
+			args := popArgs(stk)
+			switch op {
+			default:
+				// if DebugOn {
+				// 	fmt.Println(op, args)
+				// }
+				return
 
-		case "cm": // update g.CTM
-			if len(args) != 6 {
-				panic("bad g.Tm")
-			}
-			var m matrix
-			for i := 0; i < 6; i++ {
-				m[i/2][i%2] = args[i].Float64()
-			}
-			m[2][2] = 1
-			g.CTM = m.mul(g.CTM)
-
-		case "gs": // set parameters from graphics state resource
-			//gs := p.Resources().Key("ExtGState").Key(args[0].Name())
-			//font := gs.Key("Font")
-			//if font.Kind() == Array && font.Len() == 2 {
-			// if DebugOn {
-			// 	fmt.Println("FONT", font)
-			// }
-			//}
-
-		case "f": // fill
-		case "g": // setgray
-		case "l": // lineto
-		case "m": // moveto
-
-		case "cs": // set colorspace non-stroking
-		case "scn": // set color non-stroking
-
-		case "re": // append rectangle to path
-			if len(args) != 4 {
-				panic("bad re")
-			}
-			x, y, w, h := args[0].Float64(), args[1].Float64(), args[2].Float64(), args[3].Float64()
-			rect = append(rect, Rect{Point{x, y}, Point{x + w, y + h}})
-
-		case "q": // save graphics state
-			gstack = append(gstack, g)
-
-		case "Q": // restore graphics state
-			n := len(gstack) - 1
-			g = gstack[n]
-			gstack = gstack[:n]
-
-		case "BT": // begin text (reset text matrix and line matrix)
-			g.Tm = ident
-			g.Tlm = g.Tm
-
-		case "ET": // end text
-
-		case "T*": // move to start of next line
-			x := matrix{{1, 0, 0}, {0, 1, 0}, {0, -g.Tl, 1}}
-			g.Tlm = x.mul(g.Tlm)
-			g.Tm = g.Tlm
-
-		case "Tc": // set character spacing
-			if len(args) != 1 {
-				panic("bad g.Tc")
-			}
-			g.Tc = args[0].Float64()
-
-		case "TD": // move text position and set leading
-			if len(args) != 2 {
-				panic("bad Td")
-			}
-			g.Tl = -args[1].Float64()
-			fallthrough
-		case "Td": // move text position
-			if len(args) != 2 {
-				panic("bad Td")
-			}
-			tx := args[0].Float64()
-			ty := args[1].Float64()
-			x := matrix{{1, 0, 0}, {0, 1, 0}, {tx, ty, 1}}
-			g.Tlm = x.mul(g.Tlm)
-			g.Tm = g.Tlm
-
-		case "Tf": // set text font and size
-			if len(args) != 2 {
-				panic("bad TL")
-			}
-			f := args[0].Name()
-			g.Tf = p.Font(f)
-			enc = g.Tf.Encoder()
-			if enc == nil {
-				if DebugOn {
-					println("no cmap for", f)
+			case "Do": // paint an XObject; a form runs in a saved graphics state
+				if form, formRes, ok := forms.form(res, args, depth); ok {
+					saved, savedEnc := g, enc
+					g.CTM = formMatrix(form).mul(g.CTM)
+					walk(form, formRes, depth+1)
+					g, enc = saved, savedEnc
 				}
-				enc = &nopEncoder{}
-			}
-			g.Tfs = args[1].Float64()
 
-		case "\"": // set spacing, move to next line, and show text
-			if len(args) != 3 {
-				panic("bad \" operator")
-			}
-			g.Tw = args[0].Float64()
-			g.Tc = args[1].Float64()
-			args = args[2:]
-			fallthrough
-		case "'": // move to next line and show text
-			if len(args) != 1 {
-				panic("bad ' operator")
-			}
-			x := matrix{{1, 0, 0}, {0, 1, 0}, {0, -g.Tl, 1}}
-			g.Tlm = x.mul(g.Tlm)
-			g.Tm = g.Tlm
-			fallthrough
-		case "Tj": // show text
-			if len(args) != 1 {
-				panic("bad Tj operator")
-			}
-			showText(args[0].RawString())
-
-		case "TJ": // show text, allowing individual glyph positioning
-			v := args[0]
-			for i := 0; i < v.Len(); i++ {
-				x := v.Index(i)
-				if x.Kind() == String {
-					showText(x.RawString())
-				} else {
-					tx := -x.Float64() / 1000 * g.Tfs * g.Th
-					g.Tm = matrix{{1, 0, 0}, {0, 1, 0}, {tx, 0, 1}}.mul(g.Tm)
+			case "cm": // update g.CTM
+				if len(args) != 6 {
+					panic("bad g.Tm")
 				}
-			}
-			showText("\n")
+				var m matrix
+				for i := 0; i < 6; i++ {
+					m[i/2][i%2] = args[i].Float64()
+				}
+				m[2][2] = 1
+				g.CTM = m.mul(g.CTM)
 
-		case "TL": // set text leading
-			if len(args) != 1 {
-				panic("bad TL")
-			}
-			g.Tl = args[0].Float64()
+			case "gs": // set parameters from graphics state resource
+				//gs := p.Resources().Key("ExtGState").Key(args[0].Name())
+				//font := gs.Key("Font")
+				//if font.Kind() == Array && font.Len() == 2 {
+				// if DebugOn {
+				// 	fmt.Println("FONT", font)
+				// }
+				//}
 
-		case "Tm": // set text matrix and line matrix
-			if len(args) != 6 {
-				panic("bad g.Tm")
-			}
-			var m matrix
-			for i := 0; i < 6; i++ {
-				m[i/2][i%2] = args[i].Float64()
-			}
-			m[2][2] = 1
-			g.Tm = m
-			g.Tlm = m
+			case "f": // fill
+			case "g": // setgray
+			case "l": // lineto
+			case "m": // moveto
 
-		case "Tr": // set text rendering mode
-			if len(args) != 1 {
-				panic("bad Tr")
-			}
-			g.Tmode = int(args[0].Int64())
+			case "cs": // set colorspace non-stroking
+			case "scn": // set color non-stroking
 
-		case "Ts": // set text rise
-			if len(args) != 1 {
-				panic("bad Ts")
-			}
-			g.Trise = args[0].Float64()
+			case "re": // append rectangle to path
+				if len(args) != 4 {
+					panic("bad re")
+				}
+				x, y, w, h := args[0].Float64(), args[1].Float64(), args[2].Float64(), args[3].Float64()
+				rect = append(rect, Rect{Point{x, y}, Point{x + w, y + h}})
 
-		case "Tw": // set word spacing
-			if len(args) != 1 {
-				panic("bad g.Tw")
-			}
-			g.Tw = args[0].Float64()
+			case "q": // save graphics state
+				gstack = append(gstack, g)
 
-		case "Tz": // set horizontal text scaling
-			if len(args) != 1 {
-				panic("bad Tz")
+			case "Q": // restore graphics state
+				n := len(gstack) - 1
+				g = gstack[n]
+				gstack = gstack[:n]
+
+			case "BT": // begin text (reset text matrix and line matrix)
+				g.Tm = ident
+				g.Tlm = g.Tm
+
+			case "ET": // end text
+
+			case "T*": // move to start of next line
+				x := matrix{{1, 0, 0}, {0, 1, 0}, {0, -g.Tl, 1}}
+				g.Tlm = x.mul(g.Tlm)
+				g.Tm = g.Tlm
+
+			case "Tc": // set character spacing
+				if len(args) != 1 {
+					panic("bad g.Tc")
+				}
+				g.Tc = args[0].Float64()
+
+			case "TD": // move text position and set leading
+				if len(args) != 2 {
+					panic("bad Td")
+				}
+				g.Tl = -args[1].Float64()
+				fallthrough
+			case "Td": // move text position
+				if len(args) != 2 {
+					panic("bad Td")
+				}
+				tx := args[0].Float64()
+				ty := args[1].Float64()
+				x := matrix{{1, 0, 0}, {0, 1, 0}, {tx, ty, 1}}
+				g.Tlm = x.mul(g.Tlm)
+				g.Tm = g.Tlm
+
+			case "Tf": // set text font and size
+				if len(args) != 2 {
+					panic("bad TL")
+				}
+				f := args[0].Name()
+				g.Tf = Font{V: res.Key("Font").Key(f)}
+				enc = g.Tf.Encoder()
+				if enc == nil {
+					if DebugOn {
+						println("no cmap for", f)
+					}
+					enc = &nopEncoder{}
+				}
+				g.Tfs = args[1].Float64()
+
+			case "\"": // set spacing, move to next line, and show text
+				if len(args) != 3 {
+					panic("bad \" operator")
+				}
+				g.Tw = args[0].Float64()
+				g.Tc = args[1].Float64()
+				args = args[2:]
+				fallthrough
+			case "'": // move to next line and show text
+				if len(args) != 1 {
+					panic("bad ' operator")
+				}
+				x := matrix{{1, 0, 0}, {0, 1, 0}, {0, -g.Tl, 1}}
+				g.Tlm = x.mul(g.Tlm)
+				g.Tm = g.Tlm
+				fallthrough
+			case "Tj": // show text
+				if len(args) != 1 {
+					panic("bad Tj operator")
+				}
+				showText(args[0].RawString())
+
+			case "TJ": // show text, allowing individual glyph positioning
+				v := args[0]
+				for i := 0; i < v.Len(); i++ {
+					x := v.Index(i)
+					if x.Kind() == String {
+						showText(x.RawString())
+					} else {
+						tx := -x.Float64() / 1000 * g.Tfs * g.Th
+						g.Tm = matrix{{1, 0, 0}, {0, 1, 0}, {tx, 0, 1}}.mul(g.Tm)
+					}
+				}
+				showText("\n")
+
+			case "TL": // set text leading
+				if len(args) != 1 {
+					panic("bad TL")
+				}
+				g.Tl = args[0].Float64()
+
+			case "Tm": // set text matrix and line matrix
+				if len(args) != 6 {
+					panic("bad g.Tm")
+				}
+				var m matrix
+				for i := 0; i < 6; i++ {
+					m[i/2][i%2] = args[i].Float64()
+				}
+				m[2][2] = 1
+				g.Tm = m
+				g.Tlm = m
+
+			case "Tr": // set text rendering mode
+				if len(args) != 1 {
+					panic("bad Tr")
+				}
+				g.Tmode = int(args[0].Int64())
+
+			case "Ts": // set text rise
+				if len(args) != 1 {
+					panic("bad Ts")
+				}
+				g.Trise = args[0].Float64()
+
+			case "Tw": // set word spacing
+				if len(args) != 1 {
+					panic("bad g.Tw")
+				}
+				g.Tw = args[0].Float64()
+
+			case "Tz": // set horizontal text scaling
+				if len(args) != 1 {
+					panic("bad Tz")
+				}
+				g.Th = args[0].Float64() / 100
 			}
-			g.Th = args[0].Float64() / 100
-		}
-	})
+		})
+	}
+	walk(p.V.Key("Contents"), p.Resources(), 0)
 	return Content{text, rect}
 }
 
